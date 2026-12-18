@@ -58,7 +58,11 @@ macro_rules! allow_syscall {
     };
 }
 
-pub fn enable_seccomp(action: SeccompAction, allow_remote_logging: bool) -> Result<(), Error> {
+pub fn enable_seccomp(
+    action: SeccompAction,
+    allow_remote_logging: bool,
+    host_locks: bool,
+) -> Result<(), Error> {
     let ctx = unsafe { seccomp_init(action.into()) };
     if ctx.is_null() {
         return Err(Error::InitSeccompContext);
@@ -205,6 +209,11 @@ pub fn enable_seccomp(action: SeccompAction, allow_remote_logging: bool) -> Resu
     allow_syscall!(ctx, libc::SYS_utimensat);
     allow_syscall!(ctx, libc::SYS_write);
     allow_syscall!(ctx, libc::SYS_writev);
+
+    if host_locks {
+        // The private files that hold the locks of a file on a read-only mount
+        allow_syscall!(ctx, libc::SYS_memfd_create);
+    }
 
     if allow_remote_logging {
         allow_syscall!(ctx, libc::SYS_sendto); // Required by syslog

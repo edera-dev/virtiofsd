@@ -977,18 +977,46 @@ pub trait FileSystem {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
-    /// TODO: support this
-    fn getlk(&self) -> io::Result<()> {
+    /// Test whether `lock` would conflict with a lock that another owner holds on `inode`, and
+    /// return the first conflicting lock, or `lock` with type `F_UNLCK` if none does. A guest
+    /// kernel sends it only after the file system enabled `FsOptions::POSIX_LOCKS` in `init`.
+    fn getlk(
+        &self,
+        ctx: Context,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        owner: u64,
+        lock: fuse::FileLock,
+        flags: u32,
+    ) -> io::Result<fuse::FileLock> {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
-    /// TODO: support this
-    fn setlk(&self) -> io::Result<()> {
+    /// Take or release `lock` on `inode` for `owner`, without waiting for another owner's lock,
+    /// where `flags` holds `fuse::LK_FLOCK` for a flock(2) request. A guest kernel sends it only
+    /// after the file system enabled `FsOptions::POSIX_LOCKS` or `FsOptions::FLOCK_LOCKS`.
+    fn setlk(
+        &self,
+        ctx: Context,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        owner: u64,
+        lock: fuse::FileLock,
+        flags: u32,
+    ) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 
-    /// TODO: support this
-    fn setlkw(&self) -> io::Result<()> {
+    /// As `setlk`, for a request that the guest would wait on.
+    fn setlkw(
+        &self,
+        ctx: Context,
+        inode: Self::Inode,
+        handle: Self::Handle,
+        owner: u64,
+        lock: fuse::FileLock,
+        flags: u32,
+    ) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
 

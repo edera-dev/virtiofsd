@@ -7,6 +7,7 @@ pub mod device_state;
 pub mod file_handle;
 mod guest_fd_limit;
 pub mod inode_store;
+mod locks;
 pub mod mount_fd;
 pub mod read_only;
 pub mod stat;
@@ -25,7 +26,7 @@ use crate::passthrough::inode_store::{
     Inode, InodeData, InodeFile, InodeIds, InodeStore, StrongInodeReference,
 };
 use crate::passthrough::util::{
-    ebadf, is_safe_inode, openat, openat_verbose, reopen_fd_through_proc,
+    ebadf, einval, fstatvfs, is_safe_inode, openat, openat_verbose, reopen_fd_through_proc,
 };
 use crate::read_dir::ReadDir;
 use crate::soft_idmap::{self, GuestGid, GuestUid, HostGid, HostUid, Id, IdMap};
@@ -42,7 +43,6 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::io::ErrorKind;
-use std::mem::MaybeUninit;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -340,6 +340,13 @@ pub struct Config {
     /// The default is `false`.
     pub posix_acl: bool,
 
+    /// Take a host lock for each lock the guest takes, so host processes and other guests that
+    /// share the directory see it. Enabled only with a guest that polls for a blocked lock
+    /// (`FsOptions::EDERA_LOCK_RETRY`), so that no request waits here for another lock holder.
+    ///
+    /// The default is `false`.
+    pub host_locks: bool,
+
     /// If `security_label` is true, then server will indicate to client
     /// to send any security context associated with file during file
     /// creation and set that security context on newly created file.
@@ -423,6 +430,7 @@ impl Default for Config {
             allow_direct_io: false,
             killpriv_v2: false,
             posix_acl: false,
+            host_locks: false,
             security_label: false,
             clean_noatime: true,
             allow_mmap: false,
@@ -484,6 +492,9 @@ pub struct PassthroughFs {
 
     // Whether posix ACLs is enabled.
     posix_acl: AtomicBool,
+
+    // The host locks that stand for the guest's locks, with `cfg.host_locks`.
+    locks: Mutex<locks::LockTable>,
 
     // Basic facts about the OS
     os_facts: oslib::OsFacts,
@@ -551,18 +562,22 @@ impl PassthroughFs {
             IdMap::empty()
         };
 
+        let guest_fds = Arc::new(GuestFdSemaphore::new(cfg.guest_fd_limit));
+        let locks = locks::LockTable::new(Arc::clone(&guest_fds), proc_self_fd.try_clone()?);
+
         let mut fs = PassthroughFs {
             inodes: Default::default(),
             next_inode: AtomicU64::new(fuse::ROOT_ID + 1),
             handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(0),
-            guest_fds: Arc::new(GuestFdSemaphore::new(cfg.guest_fd_limit)),
+            guest_fds,
             mount_fds,
             proc_self_fd,
             orig_wd_fd,
             writeback: AtomicBool::new(false),
             announce_submounts: AtomicBool::new(false),
             posix_acl: AtomicBool::new(false),
+            locks: Mutex::new(locks),
             sup_group_extension: AtomicBool::new(false),
             os_facts: oslib::OsFacts::new(),
             track_migration_info: AtomicBool::new(false),
@@ -1001,6 +1016,63 @@ impl PassthroughFs {
         Ok((Some(handle), opts))
     }
 
+    /// (dev, ino) of `inode` for its locks, or `None` if it is not a regular file. The guest
+    /// kernel keeps the locks of a directory itself, and the release of a directory handle drops
+    /// no locks here.
+    fn lock_inode(&self, inode: Inode) -> io::Result<Option<(u64, u64)>> {
+        let data = self.inodes.get(inode).ok_or_else(ebadf)?;
+        if data.mode & libc::S_IFMT != libc::S_IFREG {
+            return Ok(None);
+        }
+        Ok(Some((data.ids.dev, data.ids.ino)))
+    }
+
+    /// Run `f` on the file of guest open file `handle` and the lock key of `inode`.
+    fn with_lock_target<T>(
+        &self,
+        inode: Inode,
+        handle: Handle,
+        f: impl FnOnce(&File, locks::InodeKey) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if !self.cfg.host_locks {
+            return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+        }
+        let (dev, ino) = self.lock_inode(inode)?.ok_or_else(einval)?;
+        let data = self.find_handle(handle, inode)?;
+        let file = data.file.get()?.read().unwrap();
+        let key = (dev, ino, locks::on_read_only_mount(file.get_file())?);
+        f(file.get_file(), key)
+    }
+
+    /// Run `f` on the lock table, and close the descriptions it takes out after the table
+    /// unlocks, because a close on a network file system can wait for the server.
+    fn with_lock_table<T>(&self, f: impl FnOnce(&mut locks::LockTable) -> (T, locks::Closed)) -> T {
+        let (value, closed) = f(&mut self.locks.lock().unwrap());
+        drop(closed);
+        value
+    }
+
+    fn set_lock(
+        &self,
+        inode: Inode,
+        handle: Handle,
+        owner: u64,
+        lock: locks::Lock,
+        wait: bool,
+    ) -> io::Result<()> {
+        self.with_lock_target(inode, handle, |file, key| {
+            self.with_lock_table(|locks| {
+                // `do_release` drops the handle's locks only after it removes the handle, so a
+                // handle that is still here gets its locks dropped later, and one that is gone
+                // must take none.
+                if !self.handles.read().unwrap().contains_key(&handle) {
+                    return (Err(ebadf()), locks::Closed::default());
+                }
+                locks.set(file, key, handle, owner, lock, wait)
+            })
+        })
+    }
+
     fn do_release(&self, inode: Inode, handle: Handle) -> io::Result<()> {
         let mut handles = self.handles.write().unwrap();
 
@@ -1009,6 +1081,15 @@ impl PassthroughFs {
                 // We don't need to close the file here because that will happen automatically when
                 // the last `Arc` is dropped.
                 e.remove();
+                drop(handles);
+                // Only a regular file takes locks, so a directory skips the table.
+                let regular = self
+                    .inodes
+                    .get(inode)
+                    .is_some_and(|data| data.mode & libc::S_IFMT == libc::S_IFREG);
+                if self.cfg.host_locks && regular {
+                    self.with_lock_table(|locks| ((), locks.release(handle)));
+                }
                 return Ok(());
             }
         }
@@ -1580,11 +1661,21 @@ impl FileSystem for PassthroughFs {
             self.sup_group_extension.store(true, Ordering::Relaxed);
         }
 
+        // A migration needs nothing of this: the destination serves lock requests whenever it
+        // runs with `host_locks`. Locks do not move with a migration, so after one the guest's
+        // processes no longer exclude each other on the locks they held before it.
+        if self.cfg.host_locks && capable.contains(FsOptions::EDERA_LOCK_RETRY) {
+            opts |= FsOptions::EDERA_LOCK_RETRY
+                | (capable & (FsOptions::POSIX_LOCKS | FsOptions::FLOCK_LOCKS));
+        }
+
         Ok(opts)
     }
 
     fn destroy(&self) {
+        // The handles go first, so that a lock request still in flight finds its handle gone.
         self.handles.write().unwrap().clear();
+        self.with_lock_table(|locks| ((), locks.clear()));
         self.inodes.clear();
         self.writeback.store(false, Ordering::Relaxed);
         self.announce_submounts.store(false, Ordering::Relaxed);
@@ -1595,16 +1686,7 @@ impl FileSystem for PassthroughFs {
     fn statfs(&self, _ctx: Context, inode: Inode) -> io::Result<libc::statvfs64> {
         let data = self.inodes.get(inode).ok_or_else(ebadf)?;
         let inode_file = data.get_file()?;
-        let mut out = MaybeUninit::<libc::statvfs64>::zeroed();
-
-        // Safe because this will only modify `out` and we check the return value.
-        let res = unsafe { libc::fstatvfs64(inode_file.as_raw_fd(), out.as_mut_ptr()) };
-        if res == 0 {
-            // Safe because the kernel guarantees that `out` has been initialized.
-            Ok(unsafe { out.assume_init() })
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        fstatvfs(&inode_file)
     }
 
     fn lookup(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
@@ -2240,9 +2322,20 @@ impl FileSystem for PassthroughFs {
         _ctx: Context,
         inode: Inode,
         handle: Handle,
-        _lock_owner: u64,
+        lock_owner: u64,
     ) -> io::Result<()> {
         let data = self.find_handle(handle, inode)?;
+
+        let unlocked = if self.cfg.host_locks {
+            match self.lock_inode(inode) {
+                Ok(Some(inode)) => self.with_lock_table(|locks| locks.flush(inode, lock_owner)),
+                // A file that takes no locks has none to drop.
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(())
+        };
 
         // Since this method is called whenever an fd is closed in the client, we can emulate that
         // behavior by doing the same thing (dup-ing the fd and then immediately closing it). Safe
@@ -2254,11 +2347,58 @@ impl FileSystem for PassthroughFs {
             }
 
             if libc::close(newfd) < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
+                return Err(io::Error::last_os_error());
             }
         }
+        unlocked
+    }
+
+    fn getlk(
+        &self,
+        _ctx: Context,
+        inode: Inode,
+        handle: Handle,
+        owner: u64,
+        lock: fuse::FileLock,
+        flags: u32,
+    ) -> io::Result<fuse::FileLock> {
+        let found = self.with_lock_target(inode, handle, |file, key| {
+            self.locks
+                .lock()
+                .unwrap()
+                .get(file, key, handle, owner, guest_lock(lock, flags))
+        })?;
+        // The holder's host pid is not the guest's business, so it is never reported.
+        Ok(fuse::FileLock {
+            start: found.start,
+            end: found.end,
+            type_: found.typ as u32,
+            pid: 0,
+        })
+    }
+
+    fn setlk(
+        &self,
+        _ctx: Context,
+        inode: Inode,
+        handle: Handle,
+        owner: u64,
+        lock: fuse::FileLock,
+        flags: u32,
+    ) -> io::Result<()> {
+        self.set_lock(inode, handle, owner, guest_lock(lock, flags), false)
+    }
+
+    fn setlkw(
+        &self,
+        _ctx: Context,
+        inode: Inode,
+        handle: Handle,
+        owner: u64,
+        lock: fuse::FileLock,
+        flags: u32,
+    ) -> io::Result<()> {
+        self.set_lock(inode, handle, owner, guest_lock(lock, flags), true)
     }
 
     fn fsync(&self, _ctx: Context, inode: Inode, datasync: bool, handle: Handle) -> io::Result<()> {
@@ -2681,6 +2821,16 @@ impl FileSystem for PassthroughFs {
     }
 }
 
+/// The lock a FUSE lock request asks for.
+fn guest_lock(lock: fuse::FileLock, flags: u32) -> locks::Lock {
+    locks::Lock {
+        typ: lock.type_ as i32,
+        start: lock.start,
+        end: lock.end,
+        flock: flags & fuse::LK_FLOCK != 0,
+    }
+}
+
 impl HandleDataFile {
     fn get(&self) -> io::Result<&'_ RwLock<GuestFile>> {
         match self {
@@ -2702,6 +2852,113 @@ impl From<GuestFile> for HandleDataFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A guest lock through `PassthroughFs`: the negotiation, the host lock, its drop at flush
+    /// and at release, and no lock through a released handle.
+    #[test]
+    fn host_locks_follow_the_guest_open_files() {
+        let dir = locks::tests::TempPath(
+            std::env::temp_dir().join(format!("virtiofsd-host-locks-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("f");
+        std::fs::write(&path, b"").unwrap();
+        let fs = PassthroughFs::new(Config {
+            root_dir: dir.0.to_str().unwrap().into(),
+            host_locks: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let lock_flags = FsOptions::POSIX_LOCKS | FsOptions::FLOCK_LOCKS;
+        assert!(!fs.init(lock_flags).unwrap().intersects(lock_flags));
+        let retry = lock_flags | FsOptions::EDERA_LOCK_RETRY;
+        assert!(fs.init(retry).unwrap().contains(retry));
+
+        let ctx = Context::from(fuse::InHeader::default());
+        let name = CStr::from_bytes_with_nul(b"f\0").unwrap();
+        let inode = fs.lookup(ctx, fuse::ROOT_ID, name).unwrap().inode;
+        let open = || {
+            fs.open(ctx, inode, false, libc::O_RDWR as u32)
+                .unwrap()
+                .0
+                .unwrap()
+        };
+        let lock = |typ: i32| fuse::FileLock {
+            start: 0,
+            end: i64::MAX as u64,
+            type_: typ as u32,
+            pid: 0,
+        };
+
+        let first = open();
+        fs.setlk(ctx, inode, first, 10, lock(libc::F_WRLCK), 0)
+            .unwrap();
+        assert!(!locks::tests::host_can_lock(&path));
+        assert!(fs
+            .release(ctx, fuse::ROOT_ID, 0, first, false, false, None)
+            .is_err());
+        assert!(!locks::tests::host_can_lock(&path));
+        let found = fs
+            .getlk(ctx, inode, first, 11, lock(libc::F_RDLCK), 0)
+            .unwrap();
+        assert_eq!((found.type_, found.pid), (libc::F_WRLCK as u32, 0));
+        assert_eq!(
+            fs.setlkw(ctx, inode, first, 11, lock(libc::F_RDLCK), 0)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EOPNOTSUPP)
+        );
+        fs.flush(ctx, inode, first, 10).unwrap();
+        assert!(locks::tests::host_can_lock(&path));
+
+        let second = open();
+        fs.setlk(ctx, inode, second, 12, lock(libc::F_WRLCK), fuse::LK_FLOCK)
+            .unwrap();
+        fs.release(ctx, inode, 0, second, false, true, None)
+            .unwrap();
+        assert_eq!(
+            fs.setlk(ctx, inode, second, 12, lock(libc::F_WRLCK), fuse::LK_FLOCK)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EBADF)
+        );
+        let dir = fs
+            .opendir(ctx, fuse::ROOT_ID, libc::O_RDONLY as u32)
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(
+            fs.setlk(
+                ctx,
+                fuse::ROOT_ID,
+                dir,
+                14,
+                lock(libc::F_RDLCK),
+                fuse::LK_FLOCK
+            )
+            .unwrap_err()
+            .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        fs.releasedir(ctx, fuse::ROOT_ID, 0, dir).unwrap();
+        let third = open();
+        fs.setlk(ctx, inode, third, 13, lock(libc::F_WRLCK), fuse::LK_FLOCK)
+            .unwrap();
+        fs.release(ctx, inode, 0, first, false, false, None)
+            .unwrap();
+        fs.release(ctx, inode, 0, third, false, true, None).unwrap();
+        assert!(fs.locks.lock().unwrap().is_empty());
+
+        // A new INIT, as after a guest reboot, drops the locks of the old session.
+        let fourth = open();
+        fs.setlk(ctx, inode, fourth, 15, lock(libc::F_WRLCK), 0)
+            .unwrap();
+        assert!(!locks::tests::host_can_lock(&path));
+        fs.init(retry).unwrap();
+        assert!(locks::tests::host_can_lock(&path));
+        assert!(fs.locks.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn setxattr_non_utf8_name_does_not_clear_sgid() {

@@ -52,6 +52,17 @@ pub fn reopen_fd_through_proc(
     )
 }
 
+/// The `statvfs64` of the file system that `fd` is on.
+pub fn fstatvfs(fd: &impl AsRawFd) -> io::Result<libc::statvfs64> {
+    let mut out = std::mem::MaybeUninit::<libc::statvfs64>::zeroed();
+    // Safe because this will only modify `out` and we check the return value.
+    if unsafe { libc::fstatvfs64(fd.as_raw_fd(), out.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Safe because the kernel guarantees that `out` has been initialized.
+    Ok(unsafe { out.assume_init() })
+}
+
 /// Returns true if it's safe to open this inode without O_PATH.
 pub fn is_safe_inode(mode: u32) -> bool {
     // Only regular files and directories are considered safe to be opened from the file
