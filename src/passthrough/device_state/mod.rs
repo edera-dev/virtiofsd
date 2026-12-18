@@ -72,6 +72,11 @@ impl SerializableFileSystem for PassthroughFs {
     fn serialize(&self, mut state_pipe: File) -> io::Result<()> {
         self.track_migration_info.store(false, Ordering::Relaxed);
 
+        // Host locks do not move with a migration, and the guest keeps no copy of them.
+        if self.locks.lock().unwrap().holds_locks() {
+            warn!("Migrating while the guest holds file locks: the destination holds none of them, so they no longer exclude anyone");
+        }
+
         if self.cfg.migration_confirm_paths {
             let checker = ConfirmPaths::new(self);
             if let Err(err) = checker.confirm_paths() {

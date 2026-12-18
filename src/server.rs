@@ -151,8 +151,8 @@ impl<F: FileSystem + Sync> Server<F> {
                 Opcode::Releasedir => self.releasedir(in_header, r, w),
                 Opcode::Fsyncdir => self.fsyncdir(in_header, r, w),
                 Opcode::Getlk => self.getlk(in_header, r, w),
-                Opcode::Setlk => self.setlk(in_header, r, w),
-                Opcode::Setlkw => self.setlkw(in_header, r, w),
+                Opcode::Setlk => self.setlk(in_header, r, w, false),
+                Opcode::Setlkw => self.setlk(in_header, r, w, true),
                 Opcode::Access => self.access(in_header, r, w),
                 Opcode::Create => self.create(in_header, r, w),
                 Opcode::Interrupt => Ok(self.interrupt(in_header)),
@@ -1203,27 +1203,36 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn getlk(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
-        if let Err(e) = self.fs.getlk() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
+    fn getlk(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+        let lk_in: LkIn = r.read_obj().map_err(Error::DecodeMessage)?;
+
+        match self.fs.getlk(
+            Context::from(in_header),
+            in_header.nodeid.into(),
+            lk_in.fh.into(),
+            lk_in.owner,
+            lk_in.lk,
+            lk_in.lk_flags,
+        ) {
+            Ok(lk) => reply_ok(Some(LkOut { lk }), None, in_header.unique, w),
+            Err(e) => reply_error(e, in_header.unique, w),
         }
     }
 
-    fn setlk(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
-        if let Err(e) = self.fs.setlk() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
-        }
-    }
+    fn setlk(&self, in_header: InHeader, mut r: Reader, w: Writer, wait: bool) -> Result<usize> {
+        let lk_in: LkIn = r.read_obj().map_err(Error::DecodeMessage)?;
 
-    fn setlkw(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
-        if let Err(e) = self.fs.setlkw() {
-            reply_error(e, in_header.unique, w)
+        let ctx = Context::from(in_header);
+        let (inode, handle) = (in_header.nodeid.into(), lk_in.fh.into());
+        let (owner, lk, lk_flags) = (lk_in.owner, lk_in.lk, lk_in.lk_flags);
+        let result = if wait {
+            self.fs.setlkw(ctx, inode, handle, owner, lk, lk_flags)
         } else {
-            Ok(0)
+            self.fs.setlk(ctx, inode, handle, owner, lk, lk_flags)
+        };
+        match result {
+            Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
+            Err(e) => reply_error(e, in_header.unique, w),
         }
     }
 

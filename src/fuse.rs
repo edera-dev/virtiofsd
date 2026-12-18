@@ -207,6 +207,10 @@ const DIRECT_IO_ALLOW_MMAP: u64 = 1 << 36;
 /// We need this for idmapped mounts support
 const ALLOW_IDMAP: u64 = 1 << 40;
 
+/// Edera extension: the kernel polls with `FUSE_SETLK` when `FUSE_SETLKW` fails with
+/// `EOPNOTSUPP`, so the server never waits for a lock.
+const EDERA_LOCK_RETRY: u64 = 1 << 62;
+
 bitflags! {
     /// A bitfield passed in as a parameter to and returned from the `init` method of the
     /// `FileSystem` trait.
@@ -463,6 +467,9 @@ bitflags! {
 
         /// Indicates if idmapped mounts are allowed for virtiofs.
         const ALLOW_IDMAP = ALLOW_IDMAP;
+
+        /// The kernel polls for a lock that `FUSE_SETLKW` refuses with `EOPNOTSUPP`.
+        const EDERA_LOCK_RETRY = EDERA_LOCK_RETRY;
     }
 }
 

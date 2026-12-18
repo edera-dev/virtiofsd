@@ -177,6 +177,12 @@ struct Opt {
     #[arg(long)]
     readonly: bool,
 
+    /// Take a host lock for each lock the guest takes, so host processes and other guests that
+    /// share the directory see it, for a guest that polls for a blocked lock. Locks on a
+    /// read-only mount or on a directory, or with --readonly, stay in the guest.
+    #[arg(long)]
+    host_locks: bool,
+
     /// Action to take when seccomp finds a not allowed syscall (none, kill, log, trap)
     #[arg(long, value_parser = parse_seccomp, default_value = "kill")]
     seccomp: SeccompAction,
@@ -820,6 +826,7 @@ fn main() {
         process::exit(1)
     });
 
+    let host_locks = opt.host_locks && !opt.readonly;
     let fs_cfg = passthrough::Config {
         entry_timeout: timeout,
         attr_timeout: timeout,
@@ -838,6 +845,7 @@ fn main() {
         killpriv_v2,
         security_label: opt.security_label,
         posix_acl: opt.posix_acl,
+        host_locks,
         clean_noatime: !opt.preserve_noatime,
         allow_mmap: opt.allow_mmap,
         migration_on_error: opt.migration_on_error,
@@ -853,7 +861,7 @@ fn main() {
     // Must happen before we start the thread pool
     match opt.seccomp {
         SeccompAction::Allow => {}
-        _ => enable_seccomp(opt.seccomp, opt.syslog).unwrap(),
+        _ => enable_seccomp(opt.seccomp, opt.syslog, host_locks).unwrap(),
     }
 
     // We don't modify the capabilities if the user call us without

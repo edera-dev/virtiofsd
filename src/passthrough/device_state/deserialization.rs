@@ -137,6 +137,8 @@ impl serialized::PassthroughFsV1 {
 
         // Reconstruct handles (i.e., open those files)
         *fs.handles.write().unwrap() = BTreeMap::new();
+        // Host locks do not move with a migration, and they belonged to the replaced handles.
+        fs.with_lock_table(|locks| ((), locks.clear()));
         for handle in self.handles {
             handle.deserialize_with_fs(fs)?;
         }
